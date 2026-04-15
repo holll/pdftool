@@ -44,7 +44,7 @@ func splitBySpan(inFile, outDir string, span, angle int) error {
 			srcPath = tmpRotated
 		}
 
-		if err = os.Rename(srcPath, dstPath); err != nil {
+		if err = MoveFile(srcPath, dstPath); err != nil {
 			return err
 		}
 	}
