@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 
 	"github.com/pdfcpu/pdfcpu/pkg/api"
@@ -13,6 +14,9 @@ func mergeFiles(outFile string, inFiles []string, angle int) error {
 
 	if err := api.MergeCreateFile(inFiles, outFile, false, conf); err != nil {
 		return fmt.Errorf("合并失败: %w", err)
+	}
+	if err := api.RemoveBookmarksFile(outFile, outFile, conf); err != nil && !errors.Is(err, api.ErrNoOutlines) {
+		return fmt.Errorf("移除合并文件书签失败: %w", err)
 	}
 
 	if angle != 0 {

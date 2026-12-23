@@ -15,7 +15,7 @@ var (
 )
 
 func printHelp() {
-	fmt.Println(`PDFTool - PDF Split/Merge Utility
+	fmt.Print(`PDFTool - PDF Split/Merge Utility
 
 用法:
   pdftool <command> [参数]
@@ -27,6 +27,7 @@ func printHelp() {
 
 示例:
   pdftool split -in input.pdf -outdir out -span 1 -rotate 90
+  pdftool split -in input.pdf -outdir out -export "2-4"
   pdftool merge -dir pdfs -out merged.pdf -rotate 180
 
 查看帮助:
@@ -61,14 +62,22 @@ func main() {
 
 		inFile := fs.String("in", "", "输入 PDF 文件路径")
 		outDir := fs.String("outdir", "", "输出目录（默认输入文件所在目录）")
-		span := fs.Int("span", 1, "每多少页拆分一次（默认为1）")
-		pages := fs.String("pages", "", "指定页面拆分（如: 1-3,5,8-10，与 span 二选一）")
+		span := fs.Int("span", 0, "每多少页拆分一次（默认为1）")
+		pages := fs.String("pages", "", "按分割点拆分（如: 3,6，生成 [1-2]、[3-5]、[6-end]）")
+		export := fs.String("export", "", "提取指定页或连续页（如: 3 或 3-5；多个范围用逗号分隔）")
 		rotate := fs.Int("rotate", 0, "旋转角度（0/90/180/270）")
 
 		fs.Parse(os.Args[2:])
 
 		if *inFile == "" {
 			fmt.Println("错误：必须指定 -in 输入文件")
+			return
+		}
+		if _, err := os.Stat(*inFile); err != nil {
+			fmt.Println("错误：输入文件不可用：", err)
+			if os.IsNotExist(err) {
+				fmt.Println("提示：Windows PowerShell 中路径含括号时，请将整个路径放在双引号中")
+			}
 			return
 		}
 
@@ -78,21 +87,34 @@ func main() {
 		}
 		mustMkdirAll(*outDir)
 
-		// 默认 span 模式
-		if *span == 0 && *pages == "" {
+		// 默认按每页拆分。
+		if *span == 0 && *pages == "" && *export == "" {
 			*span = 1
 		}
 
-		// 互斥检查
-		if *span != 0 && *pages != "" {
-			fmt.Println("错误：-span 与 -pages 不能同时使用")
+		// 三种模式互斥。
+		modeCount := 0
+		if *span != 0 {
+			modeCount++
+		}
+		if *pages != "" {
+			modeCount++
+		}
+		if *export != "" {
+			modeCount++
+		}
+		if modeCount > 1 {
+			fmt.Println("错误：-span、-pages、-export 只能指定一个")
 			return
 		}
 
 		var err error
-		if *pages != "" {
+		switch {
+		case *export != "":
+			err = exportPages(*inFile, *outDir, *export, *rotate)
+		case *pages != "":
 			err = splitByPages(*inFile, *outDir, *pages, *rotate)
-		} else {
+		default:
 			err = splitBySpan(*inFile, *outDir, *span, *rotate)
 		}
 

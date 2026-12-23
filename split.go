@@ -12,6 +12,14 @@ import (
 	"github.com/pdfcpu/pdfcpu/pkg/pdfcpu/model"
 )
 
+func sequenceWidth(total int) int {
+	width := 1
+	for n := total; n >= 10; n /= 10 {
+		width++
+	}
+	return width
+}
+
 // 按 span 拆分（每 span 页一个文件）
 func splitBySpan(inFile, outDir string, span, angle int) error {
 	conf := model.NewDefaultConfiguration()
@@ -26,15 +34,21 @@ func splitBySpan(inFile, outDir string, span, angle int) error {
 		return err
 	}
 
-	entries, _ := os.ReadDir(tmpDir)
-
+	entries, err := os.ReadDir(tmpDir)
+	if err != nil {
+		return err
+	}
+	files := make([]os.DirEntry, 0, len(entries))
 	for _, e := range entries {
-		if e.IsDir() || !strings.HasSuffix(strings.ToLower(e.Name()), ".pdf") {
-			continue
+		if !e.IsDir() && strings.HasSuffix(strings.ToLower(e.Name()), ".pdf") {
+			files = append(files, e)
 		}
+	}
+	width := sequenceWidth(len(files))
 
+	for i, e := range files {
 		srcPath := filepath.Join(tmpDir, e.Name())
-		dstPath := filepath.Join(outDir, e.Name())
+		dstPath := filepath.Join(outDir, fmt.Sprintf("part_%0*d.pdf", width, i+1))
 
 		if angle != 0 {
 			tmpRotated, _ := createTempFilePath("", "rotate_", ".pdf")
@@ -83,10 +97,11 @@ func splitByPages(inFile, outDir, pages string, angle int) error {
 		ranges = append(ranges, fmt.Sprintf("%d-%d", prev, total))
 	}
 
-	// 导出每个区间
+	// 导出每个区间，序号位数按总文件数计算。
+	width := sequenceWidth(len(ranges))
 	for i, r := range ranges {
-		outFile := filepath.Join(outDir, fmt.Sprintf("part_%03d.pdf", i+1))
-		if err := api.ExtractPagesFile(inFile, outFile, []string{r}, conf); err != nil {
+		outFile := filepath.Join(outDir, fmt.Sprintf("part_%0*d.pdf", width, i+1))
+		if err := extractPageRange(inFile, outFile, r, conf); err != nil {
 			return fmt.Errorf("导出区间 %s 失败: %w", r, err)
 		}
 		if angle != 0 {
@@ -98,25 +113,117 @@ func splitByPages(inFile, outDir, pages string, angle int) error {
 	return nil
 }
 
-// 导出指定页（每页为单独文件），exportCSV 示例: "1,3,5" -> 导出 page_1.pdf, page_3.pdf ...
+// 导出指定页或连续页，每个范围生成一个文件。
+// exportCSV 示例: "1,3,5-7" -> page_1.pdf、page_3.pdf、pages_5-7.pdf。
+func extractPageRange(inFile, outFile, selection string, conf *model.Configuration) error {
+	tmpDir, err := os.MkdirTemp("", "pdftool_extract_*")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(tmpDir)
+
+	if err := api.ExtractPagesFile(inFile, tmpDir, []string{selection}, conf); err != nil {
+		return err
+	}
+	entries, err := os.ReadDir(tmpDir)
+	if err != nil {
+		return err
+	}
+	files := make([]string, 0, len(entries))
+	for _, entry := range entries {
+		if !entry.IsDir() && strings.HasSuffix(strings.ToLower(entry.Name()), ".pdf") {
+			files = append(files, filepath.Join(tmpDir, entry.Name()))
+		}
+	}
+	if len(files) == 0 {
+		return fmt.Errorf("未生成 PDF 文件")
+	}
+	if len(files) == 1 {
+		return MoveFile(files[0], outFile)
+	}
+
+	// ExtractPagesFile 为每一页生成一个 PDF，这里再合并成用户指定的连续页文件。
+	sort.Slice(files, func(i, j int) bool {
+		return extractedPageNumber(files[i]) < extractedPageNumber(files[j])
+	})
+	if err := api.MergeCreateFile(files, outFile, false, conf); err != nil {
+		return err
+	}
+	return nil
+}
+
+func extractedPageNumber(path string) int {
+	name := strings.TrimSuffix(filepath.Base(path), ".pdf")
+	idx := strings.LastIndex(name, "_page_")
+	if idx < 0 {
+		return 0
+	}
+	n, err := strconv.Atoi(name[idx+len("_page_"):])
+	if err != nil {
+		return 0
+	}
+	return n
+}
+
 func exportPages(inFile, outDir, exportCSV string, angle int) error {
-	pages := parseIntsFromCSV(exportCSV)
-	if len(pages) == 0 {
+	ranges, err := parsePageRanges(exportCSV)
+	if err != nil {
+		return err
+	}
+	if len(ranges) == 0 {
 		return fmt.Errorf("export 参数为空")
 	}
+
 	conf := model.NewDefaultConfiguration()
-	for _, p := range pages {
-		f := filepath.Join(outDir, fmt.Sprintf("page_%d.pdf", p))
-		if err := api.ExtractPagesFile(inFile, f, []string{strconv.Itoa(p)}, conf); err != nil {
-			return fmt.Errorf("导出页 %d 失败: %w", p, err)
+	for _, pageRange := range ranges {
+		name := fmt.Sprintf("pages_%d-%d.pdf", pageRange.start, pageRange.end)
+		if pageRange.start == pageRange.end {
+			name = fmt.Sprintf("page_%d.pdf", pageRange.start)
+		}
+		outFile := filepath.Join(outDir, name)
+		selection := fmt.Sprintf("%d-%d", pageRange.start, pageRange.end)
+		if err := extractPageRange(inFile, outFile, selection, conf); err != nil {
+			return fmt.Errorf("导出页范围 %s 失败: %w", selection, err)
 		}
 		if angle != 0 {
-			if err := rotateFile(f, "", angle); err != nil {
+			if err := rotateFile(outFile, "", angle); err != nil {
 				return err
 			}
 		}
 	}
 	return nil
+}
+
+type pageRange struct {
+	start int
+	end   int
+}
+
+func parsePageRanges(s string) ([]pageRange, error) {
+	var ranges []pageRange
+	for _, item := range strings.Split(strings.TrimSpace(s), ",") {
+		item = strings.TrimSpace(item)
+		if item == "" {
+			continue
+		}
+		bounds := strings.Split(item, "-")
+		if len(bounds) > 2 {
+			return nil, fmt.Errorf("无效页码范围 %q", item)
+		}
+		start, err := strconv.Atoi(strings.TrimSpace(bounds[0]))
+		if err != nil || start < 1 {
+			return nil, fmt.Errorf("无效页码 %q", item)
+		}
+		end := start
+		if len(bounds) == 2 {
+			end, err = strconv.Atoi(strings.TrimSpace(bounds[1]))
+			if err != nil || end < start {
+				return nil, fmt.Errorf("无效页码范围 %q", item)
+			}
+		}
+		ranges = append(ranges, pageRange{start: start, end: end})
+	}
+	return ranges, nil
 }
 
 // 解析 CSV 中的整数
