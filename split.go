@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -9,194 +10,179 @@ import (
 	"strings"
 
 	"github.com/pdfcpu/pdfcpu/pkg/api"
+	"github.com/pdfcpu/pdfcpu/pkg/pdfcpu"
 	"github.com/pdfcpu/pdfcpu/pkg/pdfcpu/model"
 )
 
+// pageRange 表示 [from, thru] 的闭区间页码（从 1 开始）。
+type pageRange struct {
+	from, thru int
+}
+
+// spanFileName 与 pdfcpu 的 SplitFile 命名保持一致：
+// 单页 {name}_{page}.pdf，多页 {name}_{from}-{thru}.pdf。
+func spanFileName(inFile string, from, thru, width int) string {
+	base := filepath.Base(inFile)
+	if ext := filepath.Ext(base); strings.EqualFold(ext, ".pdf") {
+		base = strings.TrimSuffix(base, ext)
+	}
+	if from == thru {
+		return fmt.Sprintf("%s_%0*d.pdf", base, width, from)
+	}
+	return fmt.Sprintf("%s_%0*d-%0*d.pdf", base, width, from, width, thru)
+}
+
 func sequenceWidth(total int) int {
 	width := 1
-	for n := total; n >= 10; n /= 10 {
+	for total >= 10 {
+		total /= 10
 		width++
 	}
 	return width
 }
 
-// 按 span 拆分（每 span 页一个文件）
-func splitBySpan(inFile, outDir string, span, angle int) error {
-	conf := model.NewDefaultConfiguration()
-	tmpDir, err := os.MkdirTemp("", "pdftool_split_*")
+// openPDF 读取 PDF 上下文，返回总页数。
+func openPDF(inFile string) (*model.Context, int, error) {
+	ctx, err := api.ReadContextFile(inFile)
 	if err != nil {
-		return err
+		return nil, 0, fmt.Errorf("读取 PDF 失败: %w", err)
 	}
-	defer os.RemoveAll(tmpDir)
+	return ctx, ctx.PageCount, nil
+}
 
-	// 拆分到临时目录
-	if err = api.SplitFile(inFile, tmpDir, span, conf); err != nil {
-		return err
-	}
-
-	entries, err := os.ReadDir(tmpDir)
+// writePageRange 从已解析的上下文里抽出 [from, thru] 页单独写出，并按需旋转。
+func writePageRange(doc *model.Context, outPath string, from, thru, angle int) error {
+	sub, err := pdfcpu.ExtractPages(doc, api.PagesForPageRange(from, thru), false)
 	if err != nil {
-		return err
+		return fmt.Errorf("抽取第 %d-%d 页失败: %w", from, thru, err)
 	}
-	files := make([]os.DirEntry, 0, len(entries))
-	for _, e := range entries {
-		if !e.IsDir() && strings.HasSuffix(strings.ToLower(e.Name()), ".pdf") {
-			files = append(files, e)
+	if err := api.WriteContextFile(sub, outPath); err != nil {
+		return fmt.Errorf("写出 %s 失败: %w", outPath, err)
+	}
+	if angle != 0 {
+		return rotateFileInplace(outPath, angle)
+	}
+	return nil
+}
+
+// runSplit 是 split/export 的公共执行器：逐段写出、上报进度、支持中途取消。
+func runSplit(ctx context.Context, doc *model.Context, inFile, outDir string,
+	ranges []pageRange, angle int, fileNames func(pageRange, int) string, progress ProgressFunc) error {
+	if err := os.MkdirAll(outDir, 0o755); err != nil {
+		return fmt.Errorf("创建输出目录失败: %w", err)
+	}
+	if progress != nil {
+		if err := progress(ctx, 0, len(ranges), "开始拆分，共 "+strconv.Itoa(len(ranges))+" 份"); err != nil {
+			return err
 		}
 	}
-	width := sequenceWidth(len(files))
-
-	for i, e := range files {
-		srcPath := filepath.Join(tmpDir, e.Name())
-		dstPath := filepath.Join(outDir, fmt.Sprintf("part_%0*d.pdf", width, i+1))
-
-		if angle != 0 {
-			tmpRotated, _ := createTempFilePath("", "rotate_", ".pdf")
-			if err = rotateFile(srcPath, tmpRotated, angle); err != nil {
+	width := sequenceWidth(len(ranges))
+	for i, r := range ranges {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		out := filepath.Join(outDir, fileNames(r, width))
+		if err := writePageRange(doc, out, r.from, r.thru, angle); err != nil {
+			return err
+		}
+		if progress != nil {
+			if err := progress(ctx, i+1, len(ranges), "已写出 "+filepath.Base(out)); err != nil {
 				return err
 			}
-			srcPath = tmpRotated
-		}
-
-		if err = MoveFile(srcPath, dstPath); err != nil {
-			return err
 		}
 	}
 	return nil
 }
 
-// 按分割点拆分：pages 为类似 "3,6" 的分割点，生成多个区间文件：part_001.pdf ...
-func splitByPages(inFile, outDir, pages string, angle int) error {
-	// 解析分割点
+// splitBySpan 按 span 拆分（每 span 页一个文件），输出到 outDir。
+func splitBySpan(ctx context.Context, inFile, outDir string, span, angle int, progress ProgressFunc) error {
+	if span < 1 {
+		return fmt.Errorf("span 必须为正整数")
+	}
+	doc, total, err := openPDF(inFile)
+	if err != nil {
+		return err
+	}
+	var ranges []pageRange
+	for from := 1; from <= total; from += span {
+		thru := from + span - 1
+		if thru > total {
+			thru = total
+		}
+		ranges = append(ranges, pageRange{from, thru})
+	}
+	if len(ranges) == 0 {
+		return fmt.Errorf("PDF 没有可拆分的页面")
+	}
+	return runSplit(ctx, doc, inFile, outDir, ranges, angle,
+		func(r pageRange, width int) string { return spanFileName(inFile, r.from, r.thru, width) }, progress)
+}
+
+// splitByPages 按分割点拆分：pages 为类似 "3,6" 的分割点，生成 [1-2],[3-5],[6-end] 等区间文件。
+func splitByPages(ctx context.Context, inFile, outDir, pages string, angle int, progress ProgressFunc) error {
 	parts := parseIntsFromCSV(pages)
 	if len(parts) == 0 {
-		return fmt.Errorf("pages 参数为空")
+		return fmt.Errorf("pages 参数为空或包含非法值")
 	}
 	sort.Ints(parts)
 
-	// 获取原始页数（使用 api.PageCountFile）
-	conf := model.NewDefaultConfiguration()
-	total, err := api.PageCountFile(inFile)
+	doc, total, err := openPDF(inFile)
 	if err != nil {
-		return fmt.Errorf("无法获取页数: %w", err)
+		return err
 	}
 
-	// 生成区间 [1, p1-1], [p1, p2-1], ..., [last, total]
-	ranges := make([]string, 0)
-	prev := 1
+	// 过滤无效分割点：越界报错；分割点 1 或重复值无意义，跳过
+	valid := make([]int, 0, len(parts))
+	seen := make(map[int]bool, len(parts))
 	for _, p := range parts {
 		if p < 1 || p > total {
 			return fmt.Errorf("分割点 %d 超出页数范围 1-%d", p, total)
 		}
-		if p-1 >= prev {
-			ranges = append(ranges, fmt.Sprintf("%d-%d", prev, p-1))
+		if p == 1 || seen[p] {
+			continue
 		}
+		seen[p] = true
+		valid = append(valid, p)
+	}
+	if len(valid) == 0 {
+		return fmt.Errorf("pages 中无有效分割点（分割点 1 或重复值无意义）")
+	}
+
+	var ranges []pageRange
+	prev := 1
+	for _, p := range valid {
+		ranges = append(ranges, pageRange{prev, p - 1})
 		prev = p
 	}
-	if prev <= total {
-		ranges = append(ranges, fmt.Sprintf("%d-%d", prev, total))
-	}
+	ranges = append(ranges, pageRange{prev, total})
 
-	// 导出每个区间，序号位数按总文件数计算。
-	width := sequenceWidth(len(ranges))
-	for i, r := range ranges {
-		outFile := filepath.Join(outDir, fmt.Sprintf("part_%0*d.pdf", width, i+1))
-		if err := extractPageRange(inFile, outFile, r, conf); err != nil {
-			return fmt.Errorf("导出区间 %s 失败: %w", r, err)
-		}
-		if angle != 0 {
-			if err := rotateFile(outFile, "", angle); err != nil {
-				return err
-			}
-		}
-	}
-	return nil
+	return runSplit(ctx, doc, inFile, outDir, ranges, angle,
+		func(r pageRange, width int) string { return spanFileName(inFile, r.from, r.thru, width) }, progress)
 }
 
-// 导出指定页或连续页，每个范围生成一个文件。
-// exportCSV 示例: "1,3,5-7" -> page_1.pdf、page_3.pdf、pages_5-7.pdf。
-func extractPageRange(inFile, outFile, selection string, conf *model.Configuration) error {
-	tmpDir, err := os.MkdirTemp("", "pdftool_extract_*")
-	if err != nil {
-		return err
-	}
-	defer os.RemoveAll(tmpDir)
-
-	if err := api.ExtractPagesFile(inFile, tmpDir, []string{selection}, conf); err != nil {
-		return err
-	}
-	entries, err := os.ReadDir(tmpDir)
-	if err != nil {
-		return err
-	}
-	files := make([]string, 0, len(entries))
-	for _, entry := range entries {
-		if !entry.IsDir() && strings.HasSuffix(strings.ToLower(entry.Name()), ".pdf") {
-			files = append(files, filepath.Join(tmpDir, entry.Name()))
-		}
-	}
-	if len(files) == 0 {
-		return fmt.Errorf("未生成 PDF 文件")
-	}
-	if len(files) == 1 {
-		return MoveFile(files[0], outFile)
-	}
-
-	// ExtractPagesFile 为每一页生成一个 PDF，这里再合并成用户指定的连续页文件。
-	sort.Slice(files, func(i, j int) bool {
-		return extractedPageNumber(files[i]) < extractedPageNumber(files[j])
-	})
-	if err := api.MergeCreateFile(files, outFile, false, conf); err != nil {
-		return err
-	}
-	return nil
-}
-
-func extractedPageNumber(path string) int {
-	name := strings.TrimSuffix(filepath.Base(path), ".pdf")
-	idx := strings.LastIndex(name, "_page_")
-	if idx < 0 {
-		return 0
-	}
-	n, err := strconv.Atoi(name[idx+len("_page_"):])
-	if err != nil {
-		return 0
-	}
-	return n
-}
-
-func exportPages(inFile, outDir, exportCSV string, angle int) error {
+// exportPages 导出指定页或连续页，每个页码/范围输出一个文件。
+func exportPages(ctx context.Context, inFile, outDir, exportCSV string, angle int, progress ProgressFunc) error {
 	ranges, err := parsePageRanges(exportCSV)
+	if err != nil || len(ranges) == 0 {
+		return fmt.Errorf("export 参数为空或包含非法值")
+	}
+
+	doc, total, err := openPDF(inFile)
 	if err != nil {
 		return err
 	}
-	if len(ranges) == 0 {
-		return fmt.Errorf("export 参数为空")
+	for _, r := range ranges {
+		if r.from < 1 || r.thru > total {
+			return fmt.Errorf("导出页码范围 %d-%d 超出页数范围 1-%d", r.from, r.thru, total)
+		}
 	}
-
-	conf := model.NewDefaultConfiguration()
-	for _, pageRange := range ranges {
-		name := fmt.Sprintf("pages_%d-%d.pdf", pageRange.start, pageRange.end)
-		if pageRange.start == pageRange.end {
-			name = fmt.Sprintf("page_%d.pdf", pageRange.start)
-		}
-		outFile := filepath.Join(outDir, name)
-		selection := fmt.Sprintf("%d-%d", pageRange.start, pageRange.end)
-		if err := extractPageRange(inFile, outFile, selection, conf); err != nil {
-			return fmt.Errorf("导出页范围 %s 失败: %w", selection, err)
-		}
-		if angle != 0 {
-			if err := rotateFile(outFile, "", angle); err != nil {
-				return err
+	return runSplit(ctx, doc, inFile, outDir, ranges, angle,
+		func(r pageRange, _ int) string {
+			if r.from == r.thru {
+				return fmt.Sprintf("page_%d.pdf", r.from)
 			}
-		}
-	}
-	return nil
-}
-
-type pageRange struct {
-	start int
-	end   int
+			return fmt.Sprintf("pages_%d-%d.pdf", r.from, r.thru)
+		}, progress)
 }
 
 func parsePageRanges(s string) ([]pageRange, error) {
@@ -210,23 +196,23 @@ func parsePageRanges(s string) ([]pageRange, error) {
 		if len(bounds) > 2 {
 			return nil, fmt.Errorf("无效页码范围 %q", item)
 		}
-		start, err := strconv.Atoi(strings.TrimSpace(bounds[0]))
-		if err != nil || start < 1 {
-			return nil, fmt.Errorf("无效页码 %q", item)
+		from, err := strconv.Atoi(strings.TrimSpace(bounds[0]))
+		if err != nil || from < 1 {
+			return nil, fmt.Errorf("无效页码范围 %q", item)
 		}
-		end := start
+		thru := from
 		if len(bounds) == 2 {
-			end, err = strconv.Atoi(strings.TrimSpace(bounds[1]))
-			if err != nil || end < start {
+			thru, err = strconv.Atoi(strings.TrimSpace(bounds[1]))
+			if err != nil || thru < from {
 				return nil, fmt.Errorf("无效页码范围 %q", item)
 			}
 		}
-		ranges = append(ranges, pageRange{start: start, end: end})
+		ranges = append(ranges, pageRange{from, thru})
 	}
 	return ranges, nil
 }
 
-// 解析 CSV 中的整数
+// parseIntsFromCSV 解析 CSV 中的整数（支持 3-6 这类范围写法）。
 func parseIntsFromCSV(s string) []int {
 	s = strings.TrimSpace(s)
 	if s == "" {
@@ -240,7 +226,6 @@ func parseIntsFromCSV(s string) []int {
 			continue
 		}
 		if strings.Contains(p, "-") {
-			// 支持像 3-6 的范围（这里将其拆成单个点，供上层逻辑使用）
 			bounds := strings.SplitN(p, "-", 2)
 			a, err1 := strconv.Atoi(strings.TrimSpace(bounds[0]))
 			b, err2 := strconv.Atoi(strings.TrimSpace(bounds[1]))
@@ -249,10 +234,8 @@ func parseIntsFromCSV(s string) []int {
 					out = append(out, i)
 				}
 			}
-		} else {
-			if n, err := strconv.Atoi(p); err == nil {
-				out = append(out, n)
-			}
+		} else if n, err := strconv.Atoi(p); err == nil {
+			out = append(out, n)
 		}
 	}
 	return out

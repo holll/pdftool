@@ -15,7 +15,7 @@ func TestParsePageRanges(t *testing.T) {
 	if err != nil {
 		t.Fatalf("parsePageRanges returned error: %v", err)
 	}
-	want := []pageRange{{start: 1, end: 1}, {start: 3, end: 3}, {start: 5, end: 7}}
+	want := []pageRange{{from: 1, thru: 1}, {from: 3, thru: 3}, {from: 5, thru: 7}}
 	if len(got) != len(want) {
 		t.Fatalf("got %d ranges, want %d", len(got), len(want))
 	}
